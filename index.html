@@ -12,7 +12,7 @@ button,label.pick{display:block;background:#0b6e4f;color:#fff;text-align:center;
 </style></head><body>
 <h2>បញ្ចូលសំឡេងខ្មែរ</h2>
 <input id="key" type="password" placeholder="Gemini API key (ដាក់តែម្ដង)">
-<input id="model" value="gemini-3.8-flash">
+<input id="model" value="gemini-flash-lite-latest">
 <label class="pick">រើសវីដេអូ<input id="file" type="file" accept="video/*" hidden></label>
 <p id="status" role="status"></p>
 <video id="video" playsinline controls></video>
@@ -42,11 +42,10 @@ async function findSubtitles(total){
   if(video.readyState<2) await new Promise(ok=>video.onloadeddata=ok);
   const W=640,H=88, c=document.createElement('canvas'), g=c.getContext('2d',{willReadFrequently:true});
   const full=document.createElement('canvas'), fg=full.getContext('2d');
-  c.width=W;c.height=H;full.width=480;full.height=Math.round(480*video.videoHeight/video.videoWidth);
+  c.width=W;c.height=H;full.width=384;full.height=Math.round(384*video.videoHeight/video.videoWidth);
   const snap=()=>{fg.drawImage(video,0,0,full.width,full.height);return full.toDataURL('image/jpeg',0.7).split(',')[1]};
   const segs=[];let cur=null;
-  for(let t=0.01;t<total;t+=0.2){
-    await seek(t);
+  const check=t=>{
     g.drawImage(video,0,video.videoHeight*0.76,video.videoWidth,video.videoHeight*0.22,0,0,W,H);
     const p=g.getImageData(0,0,W,H).data, m=new Uint8Array(W*H);
     const dark=i=>Math.max(p[i*4],p[i*4+1],p[i*4+2])<100;
@@ -54,20 +53,33 @@ async function findSubtitles(total){
     for(let i=3;i<W*H-3;i++){
       if(Math.min(p[i*4],p[i*4+1],p[i*4+2])>200&&(dark(i-3)||dark(i-2)||dark(i+2)||dark(i+3))){m[i]=1;n++}
     }
-    if(n<120){cur=null;continue}
+    if(n<120){cur=null;return}
     if(cur){for(let i=0;i<m.length;i++){both+=m[i]&cur.m[i];any+=m[i]|cur.m[i]}}
-    if(cur&&both/any>0.45){if(!cur.sharp){cur.img=snap();cur.sharp=true}cur.end=t+0.2;continue}
-    cur={start:t,end:t+0.2,m,img:snap()};segs.push(cur);
+    if(cur&&both/any>0.45){if(!cur.sharp){cur.img=snap();cur.sharp=true}cur.end=t+0.25;return}
+    cur={start:t,end:t+0.25,m,img:snap()};segs.push(cur);
     say(`កំពុងរកអក្សរលើអេក្រង់ ${Math.round(t/total*100)}%`);
-  }
+  };
+  await seek(0);
+  video.muted=true; video.playbackRate=4;
+  await new Promise((ok,fail)=>{
+    let last=-1;
+    const frame=(now,meta)=>{
+      if(meta.mediaTime-last>=0.2){last=meta.mediaTime;check(last)}
+      if(!video.ended) video.requestVideoFrameCallback(frame);
+    };
+    video.onended=()=>{video.onended=null;ok()};
+    video.requestVideoFrameCallback(frame);
+    video.play().catch(fail);
+  });
+  video.playbackRate=1; video.muted=false;
   await seek(0);
   return segs.filter(s=>s.end-s.start>=0.39);
 }
 
 async function fromSubtitles(segs,mono,rate){
-  const lines=[];
-  for(let k=0;k<segs.length;k+=25){
-    say(`កំពុងបកប្រែ ${Math.round(k/segs.length*100)}%`);
+  const lines=[], starts=[];
+  for(let k=0;k<segs.length;k+=25) starts.push(k);
+  await pool(starts,3,'កំពុងបកប្រែ',async k=>{
     const batch=segs.slice(k,k+25), from=batch[0].start, to=batch[batch.length-1].end;
     const parts=[{text:'These are frames from a Chinese drama, each with its Chinese subtitle burned in, and the matching audio. Read the Chinese subtitle of each frame and translate it into accurate, natural spoken Khmer, using the surrounding lines as context. Keep it short. Use the audio to decide the speaker gender. If a frame has no subtitle, or repeats the previous frame subtitle, use an empty string. Return only a JSON array: {"id":number,"gender":"male" or "female","khmer":string}.'},
       {inline_data:{mime_type:'audio/wav',data:await wavBase64(mono.subarray(from*rate,to*rate),rate)}}];
@@ -76,8 +88,16 @@ async function fromSubtitles(segs,mono,rate){
       const s=batch[r.id];
       if(s&&r.khmer) lines.push({start:s.start,gender:r.gender,khmer:r.khmer});
     }
-  }
-  return lines;
+  });
+  return lines.sort((a,b)=>a.start-b.start);
+}
+
+async function pool(items,size,label,fn){
+  const out=[];let next=0,done=0;
+  await Promise.all(Array.from({length:size},async()=>{
+    while(next<items.length){const i=next++;out[i]=await fn(items[i],i);say(`${label} ${++done}/${items.length}`)}
+  }));
+  return out;
 }
 
 async function translate(data){
@@ -109,7 +129,7 @@ $('file').onchange=async e=>{
   const file=e.target.files[0]; if(!file) return;
   if(!$('key').value.trim()) return say('សូមដាក់ API key សិន រួចរើសវីដេអូម្ដងទៀត');
   try{localStorage.setItem('key',$('key').value.trim())}catch(e){}
-  $('play').hidden=$('save').hidden=true; mix=null;
+  $('play').hidden=$('save').hidden=true; mix=null; dubbing=false;
   video.src=URL.createObjectURL(file);
   try{
     say('កំពុងដកសំឡេង...');
@@ -131,12 +151,17 @@ $('file').onchange=async e=>{
     const out=new Float32Array(Math.ceil(total*RATE));
     const gain=new Float32Array(out.length).fill(1), voice=new Float32Array(out.length);
     const decoder=new OfflineAudioContext(1,1,RATE);
+    const audio=await pool(lines,10,'កំពុងបង្កើតសំឡេង',async l=>{
+      for(let n=0;;n++){
+        const res=await fetch('/api/tts',{method:'POST',body:JSON.stringify({text:l.khmer,gender:l.gender})});
+        if(res.ok) return res.arrayBuffer();
+        if(n>=3) throw new Error('TTS: '+await res.text());
+        await new Promise(ok=>setTimeout(ok,2000*(n+1)));
+      }
+    });
     let prevEnd=0;
     for(let i=0;i<lines.length;i++){
-      say(`កំពុងបង្កើតសំឡេង ${i+1}/${lines.length}`);
-      const res=await fetch('/api/tts',{method:'POST',body:JSON.stringify({text:lines[i].khmer,gender:lines[i].gender})});
-      if(!res.ok) throw new Error('TTS: '+await res.text());
-      let clip=await decoder.decodeAudioData(await res.arrayBuffer());
+      let clip=await decoder.decodeAudioData(audio[i]);
       const room=Math.max((lines[i+1]?.start??total)-lines[i].start,0.5);
       const speed=Math.min(Math.max(clip.duration/room,1),1.6);
       if(speed>1){
