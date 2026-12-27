@@ -35,10 +35,58 @@ function wavBase64(samples,rate){
   return new Promise(ok=>{const r=new FileReader();r.onload=()=>ok(r.result.split(',')[1]);r.readAsDataURL(new Blob([v]))});
 }
 
+
+function seek(t){return new Promise(ok=>{video.onseeked=()=>{video.onseeked=null;ok()};video.currentTime=t})}
+async function findSubtitles(total){
+  if(video.readyState<2) await new Promise(ok=>video.onloadeddata=ok);
+  const W=640,H=88, c=document.createElement('canvas'), g=c.getContext('2d',{willReadFrequently:true});
+  const full=document.createElement('canvas'), fg=full.getContext('2d');
+  c.width=W;c.height=H;full.width=480;full.height=Math.round(480*video.videoHeight/video.videoWidth);
+  const snap=()=>{fg.drawImage(video,0,0,full.width,full.height);return full.toDataURL('image/jpeg',0.7).split(',')[1]};
+  const segs=[];let cur=null;
+  for(let t=0.01;t<total;t+=0.2){
+    await seek(t);
+    g.drawImage(video,0,video.videoHeight*0.76,video.videoWidth,video.videoHeight*0.22,0,0,W,H);
+    const p=g.getImageData(0,0,W,H).data, m=new Uint8Array(W*H);
+    const dark=i=>Math.max(p[i*4],p[i*4+1],p[i*4+2])<100;
+    let n=0,both=0,any=0;
+    for(let i=3;i<W*H-3;i++){
+      if(Math.min(p[i*4],p[i*4+1],p[i*4+2])>200&&(dark(i-3)||dark(i-2)||dark(i+2)||dark(i+3))){m[i]=1;n++}
+    }
+    if(n<120){cur=null;continue}
+    if(cur){for(let i=0;i<m.length;i++){both+=m[i]&cur.m[i];any+=m[i]|cur.m[i]}}
+    if(cur&&both/any>0.45){if(!cur.sharp){cur.img=snap();cur.sharp=true}cur.end=t+0.2;continue}
+    cur={start:t,end:t+0.2,m,img:snap()};segs.push(cur);
+    say(`កំពុងរកអក្សរលើអេក្រង់ ${Math.round(t/total*100)}%`);
+  }
+  await seek(0);
+  return segs.filter(s=>s.end-s.start>=0.39);
+}
+
+async function fromSubtitles(segs,mono,rate){
+  const lines=[];
+  for(let k=0;k<segs.length;k+=25){
+    say(`កំពុងបកប្រែ ${Math.round(k/segs.length*100)}%`);
+    const batch=segs.slice(k,k+25), from=batch[0].start, to=batch[batch.length-1].end;
+    const parts=[{text:'These are frames from a Chinese drama, each with its Chinese subtitle burned in, and the matching audio. Read the Chinese subtitle of each frame and translate it into accurate, natural spoken Khmer, using the surrounding lines as context. Keep it short. Use the audio to decide the speaker gender. If a frame has no subtitle, or repeats the previous frame subtitle, use an empty string. Return only a JSON array: {"id":number,"gender":"male" or "female","khmer":string}.'},
+      {inline_data:{mime_type:'audio/wav',data:await wavBase64(mono.subarray(from*rate,to*rate),rate)}}];
+    batch.forEach((s,i)=>parts.push({text:`id ${i}, at ${(s.start-from).toFixed(1)}s of the audio:`},{inline_data:{mime_type:'image/jpeg',data:s.img}}));
+    for(const r of await ask(parts)){
+      const s=batch[r.id];
+      if(s&&r.khmer) lines.push({start:s.start,gender:r.gender,khmer:r.khmer});
+    }
+  }
+  return lines;
+}
+
 async function translate(data){
+  return ask([{text:PROMPT},{inline_data:{mime_type:'audio/wav',data}}]);
+}
+
+async function ask(parts){
   const url='https://generativelanguage.googleapis.com/v1beta/models/'+$('model').value.trim()+':generateContent';
   const res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':$('key').value.trim()},
-    body:JSON.stringify({contents:[{parts:[{text:PROMPT},{inline_data:{mime_type:'audio/wav',data}}]}],
+    body:JSON.stringify({contents:[{parts}],
     generationConfig:{responseMimeType:'application/json'}})});
   const json=await res.json();
   if(!res.ok) throw new Error(json.error.message);
@@ -56,8 +104,10 @@ $('file').onchange=async e=>{
     const RATE_IN=16000;
     const decoded=await new OfflineAudioContext(1,1,RATE_IN).decodeAudioData(await file.arrayBuffer());
     const mono=decoded.getChannelData(0), total=decoded.duration, step=240;
-    const lines=[];
-    for(let t=0;t<total;t+=step){
+    const segs=await findSubtitles(total);
+    let lines=[];
+    if(segs.length>2) lines=await fromSubtitles(segs,mono,RATE_IN);
+    else for(let t=0;t<total;t+=step){
       say(`កំពុងបកប្រែ ${Math.round(t/total*100)}%`);
       const part=mono.subarray(t*RATE_IN,(t+step)*RATE_IN);
       for(const l of await translate(await wavBase64(part,RATE_IN)))
@@ -69,19 +119,21 @@ $('file').onchange=async e=>{
     const out=new Float32Array(Math.ceil(total*RATE));
     const gain=new Float32Array(out.length).fill(1), voice=new Float32Array(out.length);
     const decoder=new OfflineAudioContext(1,1,RATE);
+    let prevEnd=0;
     for(let i=0;i<lines.length;i++){
       say(`កំពុងបង្កើតសំឡេង ${i+1}/${lines.length}`);
       const res=await fetch('/api/tts',{method:'POST',body:JSON.stringify({text:lines[i].khmer,gender:lines[i].gender})});
       if(!res.ok) throw new Error('TTS: '+await res.text());
       let clip=await decoder.decodeAudioData(await res.arrayBuffer());
       const room=Math.max((lines[i+1]?.start??total)-lines[i].start,0.5);
-      const speed=Math.min(Math.max(clip.duration/room,1),1.35);
+      const speed=Math.min(Math.max(clip.duration/room,1),1.6);
       if(speed>1){
         const o=new OfflineAudioContext(1,Math.ceil(clip.length/speed),RATE), s=o.createBufferSource();
         s.buffer=clip; s.playbackRate.value=speed; s.connect(o.destination); s.start();
         clip=await o.startRendering();
       }
-      const data=clip.getChannelData(0), a=Math.floor(lines[i].start*RATE);
+      const data=clip.getChannelData(0), a=Math.max(Math.floor(lines[i].start*RATE),prevEnd);
+      prevEnd=a+data.length;
       for(let j=0;j<data.length&&a+j<out.length;j++){voice[a+j]+=data[j];gain[a+j]=0.12}
     }
     const original=new OfflineAudioContext(1,out.length,RATE), s=original.createBufferSource();
