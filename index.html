@@ -276,7 +276,7 @@ async function exportVideo(){
   const video_only=await M.Conversion.init({input,output,tracks:'primary',audio:{discard:true},composable:true});
   if(!video_only.isValid||!video_only.utilizedTracks.length) throw new Error('វីដេអូប្រភេទនេះ export មិនបាន');
   const codec=await M.canEncodeAudio('aac')?'aac':'opus';
-  const audio=new M.AudioBufferSource({codec,quality:new M.Quality({bitrate:96e3})});
+  const audio=new M.AudioBufferSource({codec,bitrate:96e3});
   output.addAudioTrack(audio);
   await output.start();
   const step=RATE*5;
