@@ -266,34 +266,37 @@ $('save').onclick=async()=>{
   try{await exportVideo()}
   catch(err){$('save').disabled=false;say('export មិនបាន៖ '+err.message)}
 };
-video.addEventListener('timeupdate',()=>{
-  if($('save').disabled&&!video.paused) say(`កំពុង export ${Math.round(video.currentTime/video.duration*100)}% កុំបិទអេក្រង់`);
-});
 async function exportVideo(){
-  dubbing=false; video.pause(); stop(); video.currentTime=0;
-  ctx=ctx||new AudioContext(); await ctx.resume();
-  const dest=ctx.createMediaStreamDestination();
-  const canvas=document.createElement('canvas'), g=canvas.getContext('2d');
-  canvas.width=video.videoWidth; canvas.height=video.videoHeight;
-  const stream=new MediaStream([...canvas.captureStream(30).getTracks(),...dest.stream.getTracks()]);
-  const type=MediaRecorder.isTypeSupported('video/mp4')?'video/mp4':'video/webm';
-  const rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:1.5e6}), parts=[];
-  rec.ondataavailable=e=>parts.push(e.data);
-  rec.onstop=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(parts,{type}));
-    a.download='khmer.'+type.split('/')[1];
-    const link=$('link'); link.href=a.href; link.download=a.download; link.hidden=false;
-    $('save').disabled=false; a.click();say('រួចហើយ! ឯកសារឈ្មោះ '+a.download+' (បើមិនឃើញ ចុច link ខាងក្រោម)')};
-  const draw=()=>{g.drawImage(video,0,0);if(!video.ended)requestAnimationFrame(draw)};
-  const onPause=video.onpause, onPlaying=video.onplaying;
-  video.onended=()=>{rec.stop();stop();video.onended=null;video.onpause=onPause;video.onplaying=onPlaying};
-  await awake(); await start(dest); rec.start(1000); draw();
-  video.onpause=()=>{
-    if(video.ended) return;
-    stop(); if(rec.state==='recording') rec.pause();
-    say('export បានផ្អាក! ចុច ▶ លើវីដេអូ ដើម្បីបន្ត');
-  };
-  video.onplaying=async()=>{
-    if(!source&&rec.state==='paused'){await start(dest);rec.resume()}
-  };
+  video.pause(); stop(); await awake();
+  const M=await import('https://cdn.jsdelivr.net/npm/mediabunny@1.50.8/+esm');
+  const input=new M.Input({formats:M.ALL_FORMATS,source:new M.BlobSource(await (await fetch(video.src)).blob())});
+  const dir=await navigator.storage.getDirectory();
+  const handle=await dir.getFileHandle('khmer.mp4',{create:true});
+  const output=new M.Output({format:new M.Mp4OutputFormat(),target:new M.StreamTarget(await handle.createWritable(),{chunked:true})});
+  const video_only=await M.Conversion.init({input,output,tracks:'primary',audio:{discard:true},composable:true});
+  if(!video_only.isValid||!video_only.utilizedTracks.length) throw new Error('វីដេអូប្រភេទនេះ export មិនបាន');
+  const codec=await M.canEncodeAudio('aac')?'aac':'opus';
+  const audio=new M.AudioBufferSource({codec,quality:new M.Quality({bitrate:96e3})});
+  output.addAudioTrack(audio);
+  await output.start();
+  const step=RATE*5;
+  for(let a=0;a<mix.length;a+=step){
+    const n=Math.min(step,mix.length-a);
+    const buffer=new AudioBuffer({length:n*2,numberOfChannels:1,sampleRate:RATE*2}), c=buffer.getChannelData(0);
+    for(let i=0;i<n;i++){
+      const v=mix[a+i]/32767, next=a+i+1<mix.length?mix[a+i+1]/32767:v;
+      c[i*2]=v; c[i*2+1]=(v+next)/2;
+    }
+    await audio.add(buffer);
+    await video_only.execute({until:(a+n)/RATE});
+    say(`កំពុងរក្សាទុក ${Math.round((a+n)/mix.length*100)}%`);
+  }
+  audio.close();
+  await video_only.execute();
+  await output.finalize();
+  const file=await handle.getFile(), link=$('link');
+  link.href=URL.createObjectURL(file); link.download='khmer.mp4'; link.hidden=false;
+  $('save').disabled=false; link.click();
+  say('រួចហើយ! ឯកសារឈ្មោះ khmer.mp4 (បើមិនឃើញ ចុច link ខាងក្រោម)');
 }
 </script></body></html>
