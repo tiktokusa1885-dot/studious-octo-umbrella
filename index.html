@@ -37,6 +37,28 @@ function wavBase64(samples,rate){
 }
 
 
+let track, Sink;
+async function openAudio(file){
+  const M=await import('https://cdn.jsdelivr.net/npm/mediabunny@1.50.8/+esm');
+  const input=new M.Input({formats:M.ALL_FORMATS,source:new M.BlobSource(file)});
+  track=await input.getPrimaryAudioTrack(); Sink=M.AudioBufferSink;
+  if(!track||!(await track.canDecode())) throw new Error('អានសំឡេងក្នុងវីដេអូនេះមិនបាន');
+}
+async function audioPart(from,to,rate){
+  const out=new Float32Array(Math.ceil((to-from)*rate));
+  for await(const {buffer,timestamp} of new Sink(track).buffers(from,to)){
+    const ch=Array.from({length:buffer.numberOfChannels},(_,c)=>buffer.getChannelData(c));
+    const at=(timestamp-from)*rate, ratio=buffer.sampleRate/rate;
+    const end=Math.min(out.length,Math.ceil(at+buffer.length/ratio));
+    for(let i=Math.max(0,Math.ceil(at));i<end;i++){
+      const j=Math.min(buffer.length-1,Math.floor((i-at)*ratio));
+      let v=0; for(const c of ch) v+=c[j];
+      out[i]=v/ch.length;
+    }
+  }
+  return out;
+}
+const awake=()=>navigator.wakeLock?.request('screen').catch(()=>null);
 function seek(t){return new Promise(ok=>{video.onseeked=()=>{video.onseeked=null;ok()};video.currentTime=t})}
 async function findSubtitles(total){
   if(video.readyState<2) await new Promise(ok=>video.onloadeddata=ok);
@@ -76,13 +98,13 @@ async function findSubtitles(total){
   return segs.filter(s=>s.end-s.start>=0.39);
 }
 
-async function fromSubtitles(segs,mono,rate){
+async function fromSubtitles(segs){
   const lines=[], starts=[];
   for(let k=0;k<segs.length;k+=25) starts.push(k);
-  await pool(starts,3,'កំពុងបកប្រែ',async k=>{
+  await pool(starts,2,'កំពុងបកប្រែ',async k=>{
     const batch=segs.slice(k,k+25), from=batch[0].start, to=batch[batch.length-1].end;
     const parts=[{text:'These are frames from a Chinese drama, each with its Chinese subtitle burned in, and the matching audio. Read the Chinese subtitle of each frame and translate it into accurate, natural spoken Khmer, using the surrounding lines as context. Keep it short. Use the audio to decide the speaker gender. If a frame has no subtitle, or repeats the previous frame subtitle, use an empty string. Return only a JSON array: {"id":number,"gender":"male" or "female","khmer":string}.'},
-      {inline_data:{mime_type:'audio/wav',data:await wavBase64(mono.subarray(from*rate,to*rate),rate)}}];
+      {inline_data:{mime_type:'audio/wav',data:await wavBase64(await audioPart(from,to,16000),16000)}}];
     batch.forEach((s,i)=>parts.push({text:`id ${i}, at ${(s.start-from).toFixed(1)}s of the audio:`},{inline_data:{mime_type:'image/jpeg',data:s.img}}));
     for(const r of await ask(parts)){
       const s=batch[r.id];
@@ -92,6 +114,16 @@ async function fromSubtitles(segs,mono,rate){
   return lines.sort((a,b)=>a.start-b.start);
 }
 
+async function netFetch(what,url,options){
+  for(let i=1;;i++){
+    try{return await fetch(url,options)}
+    catch(e){
+      if(i>=6) throw new Error(what+': អ៊ិនធឺណេតដាច់ ('+e.message+')');
+      say(`${what}: អ៊ិនធឺណេតដាច់ កំពុងសាកម្ដងទៀត ${i}/5...`);
+      await new Promise(ok=>setTimeout(ok,4000*i));
+    }
+  }
+}
 async function pool(items,size,label,fn){
   const out=[];let next=0,done=0;
   await Promise.all(Array.from({length:size},async()=>{
@@ -117,13 +149,35 @@ async function ask(parts){
 }
 async function askOnce(parts,model){
   const url='https://generativelanguage.googleapis.com/v1beta/models/'+model+':generateContent';
-  const res=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':$('key').value.trim()},
+  const res=await netFetch('បកប្រែ',url,{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':$('key').value.trim()},
     body:JSON.stringify({contents:[{parts}],
     generationConfig:{responseMimeType:'application/json'}})});
   const json=await res.json();
   if(!res.ok) throw new Error(json.error.message);
   return JSON.parse(json.candidates[0].content.parts.map(p=>p.text||'').join(''));
 }
+
+function store(mode,run){
+  return new Promise((ok,fail)=>{
+    const open=indexedDB.open('dub',1);
+    open.onupgradeneeded=()=>open.result.createObjectStore('s');
+    open.onerror=()=>fail(open.error);
+    open.onsuccess=()=>{
+      const db=open.result, tx=db.transaction('s',mode), req=run(tx.objectStore('s'));
+      tx.oncomplete=()=>{db.close();ok(req.result)};
+      tx.onabort=()=>{db.close();fail(tx.error)};
+    };
+  });
+}
+const keep=(k,v)=>store('readwrite',s=>s.put(v,k)).catch(()=>{});
+const load=k=>store('readonly',s=>s.get(k)).catch(()=>null);
+(async()=>{
+  const file=await load('file'); if(!file||video.src) return;
+  video.src=URL.createObjectURL(file);
+  const saved=await load('mix');
+  if(saved instanceof Int16Array){mix=saved;$('play').hidden=$('save').hidden=false;say('វីដេអូចាស់នៅដដែល')}
+  else say('វីដេអូចាស់នៅដដែល ប៉ុន្តែមិនទាន់បកប្រែចប់');
+})();
 
 $('file').onchange=async e=>{
   const file=e.target.files[0]; if(!file) return;
@@ -132,28 +186,37 @@ $('file').onchange=async e=>{
   $('play').hidden=$('save').hidden=true; mix=null; dubbing=false;
   video.src=URL.createObjectURL(file);
   try{
+    await new Promise((ok,fail)=>{video.onloadedmetadata=ok;video.onerror=()=>fail(new Error('បើកវីដេអូមិនបាន'))});
+    if(video.duration>31*60) throw new Error('វីដេអូលើស ៣០ នាទី សូមកាត់ឱ្យខ្លីជាងនេះ');
+    await store('readwrite',s=>s.delete('mix')).catch(()=>{});
+    await keep('file',file);
     say('កំពុងដកសំឡេង...');
-    const RATE_IN=16000;
-    const decoded=await new OfflineAudioContext(1,1,RATE_IN).decodeAudioData(await file.arrayBuffer());
-    const mono=decoded.getChannelData(0), total=decoded.duration, step=240;
+    await awake();
+    await openAudio(file);
+    const total=video.duration, step=240;
     const segs=await findSubtitles(total);
     let lines=[];
-    if(segs.length>2) lines=await fromSubtitles(segs,mono,RATE_IN);
+    if(segs.length>2) lines=await fromSubtitles(segs);
     else for(let t=0;t<total;t+=step){
       say(`កំពុងបកប្រែ ${Math.round(t/total*100)}%`);
-      const part=mono.subarray(t*RATE_IN,(t+step)*RATE_IN);
-      for(const l of await translate(await wavBase64(part,RATE_IN)))
+      const part=await audioPart(t,Math.min(t+step,total),16000);
+      for(const l of await translate(await wavBase64(part,16000)))
         if(l.khmer&&+l.start+t<total) lines.push({...l,start:+l.start+t});
     }
     if(!lines.length) throw new Error('រកមិនឃើញការនិយាយ');
     lines.sort((a,b)=>a.start-b.start);
 
-    const out=new Float32Array(Math.ceil(total*RATE));
-    const gain=new Float32Array(out.length).fill(1), voice=new Float32Array(out.length);
+    const out=new Int16Array(Math.ceil(total*RATE));
+    const toInt=v=>Math.max(-1,Math.min(1,v))*32767;
+    for(let t=0;t<total;t+=60){
+      say(`កំពុងផ្គុំសំឡេង ${Math.round(t/total*100)}%`);
+      const part=await audioPart(t,Math.min(t+60,total),RATE), a=t*RATE;
+      for(let i=0;i<part.length&&a+i<out.length;i++) out[a+i]=toInt(part[i]);
+    }
     const decoder=new OfflineAudioContext(1,1,RATE);
-    const audio=await pool(lines,10,'កំពុងបង្កើតសំឡេង',async l=>{
+    const audio=await pool(lines,5,'កំពុងបង្កើតសំឡេង',async l=>{
       for(let n=0;;n++){
-        const res=await fetch('/api/tts',{method:'POST',body:JSON.stringify({text:l.khmer,gender:l.gender})});
+        const res=await netFetch('សំឡេង','/api/tts',{method:'POST',body:JSON.stringify({text:l.khmer,gender:l.gender})});
         if(res.ok) return res.arrayBuffer();
         if(n>=3) throw new Error('TTS: '+await res.text());
         await new Promise(ok=>setTimeout(ok,2000*(n+1)));
@@ -171,24 +234,23 @@ $('file').onchange=async e=>{
       }
       const data=clip.getChannelData(0), a=Math.max(Math.floor(lines[i].start*RATE),prevEnd);
       prevEnd=a+data.length;
-      for(let j=0;j<data.length&&a+j<out.length;j++){voice[a+j]+=data[j];gain[a+j]=0.12}
+      for(let j=0;j<data.length&&a+j<out.length;j++) out[a+j]=toInt(out[a+j]/32767*0.12+data[j]);
     }
-    const original=new OfflineAudioContext(1,out.length,RATE), s=original.createBufferSource();
-    s.buffer=decoded; s.connect(original.destination); s.start();
-    const bg=(await original.startRendering()).getChannelData(0);
-    for(let i=0;i<out.length;i++) out[i]=bg[i]*gain[i]+voice[i];
     mix=out;
+    await keep('mix',out);
     $('play').hidden=$('save').hidden=false;
     say('រួចរាល់!');
   }catch(err){say('មានបញ្ហា៖ '+err.message)}
 };
 
+let cached;
 function stop(){try{source?.stop()}catch(e){} source=null}
 async function start(dest){
   stop();
   ctx=ctx||new AudioContext(); await ctx.resume();
-  const buffer=ctx.createBuffer(1,mix.length,RATE); buffer.copyToChannel(mix,0);
-  source=ctx.createBufferSource(); source.buffer=buffer; source.connect(dest||ctx.destination);
+  if(!cached||cached.src!==mix){const b=ctx.createBuffer(1,mix.length,RATE), c=b.getChannelData(0);
+    for(let i=0;i<mix.length;i++) c[i]=mix[i]/32767; cached={src:mix,b}}
+  source=ctx.createBufferSource(); source.buffer=cached.b; source.connect(dest||ctx.destination);
   video.muted=true; await video.play();
   source.start(0,video.currentTime);
 }
@@ -205,13 +267,13 @@ $('save').onclick=async()=>{
   canvas.width=video.videoWidth; canvas.height=video.videoHeight;
   const stream=new MediaStream([...canvas.captureStream(30).getTracks(),...dest.stream.getTracks()]);
   const type=MediaRecorder.isTypeSupported('video/mp4')?'video/mp4':'video/webm';
-  const rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:4e6}), parts=[];
+  const rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:1.5e6}), parts=[];
   rec.ondataavailable=e=>parts.push(e.data);
   rec.onstop=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(parts,{type}));
     a.download='khmer.'+type.split('/')[1];a.click();say('បានរក្សាទុកក្នុង Download')};
   const draw=()=>{g.drawImage(video,0,0);if(!video.ended)requestAnimationFrame(draw)};
   video.onended=()=>{rec.stop();stop();video.onended=null};
-  await start(dest); rec.start(1000); draw();
+  await awake(); await start(dest); rec.start(1000); draw();
   say('កំពុង export... កុំបិទអេក្រង់');
 };
 </script></body></html>
