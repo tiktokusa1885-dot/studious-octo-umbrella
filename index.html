@@ -16,12 +16,15 @@ button,label.pick{display:block;background:#0b6e4f;color:#fff;text-align:center;
 <label class="pick">រើសវីដេអូ<input id="file" type="file" accept="video/*" hidden></label>
 <p id="status" role="status"></p>
 <video id="video" playsinline controls controlsList="nodownload"></video>
+<label>🔈 សំឡេងដើម <span id="volv">11%</span>
+<input id="vol" type="range" min="0" max="100" value="11" style="padding:0;border:0"></label>
 <button id="play" hidden>មើលជាសំឡេងខ្មែរ</button>
 <button id="save" hidden>រក្សាទុកវីដេអូខ្មែរ</button>
 <p><a id="link" hidden>ទាញយកវីដេអូខ្មែរ</a></p>
 <script>
 const $=id=>document.getElementById(id), video=$('video'), RATE=24000;
 let ctx, mix, source;
+const level=()=>$('vol').value/100;
 try{$('key').value=localStorage.getItem('key')||''}catch(e){}
 const say=t=>$('status').textContent=t;
 const PROMPT='Listen to this Chinese drama audio. Return only a JSON array, one object per spoken line: {"start":seconds,"end":seconds,"gender":"male" or "female","khmer":"short natural spoken Khmer translation"}. Times count from the start of this clip. Skip music.';
@@ -175,7 +178,7 @@ const load=k=>store('readonly',s=>s.get(k)).catch(()=>null);
 (async()=>{
   const file=await load('file'); if(!file||video.src) return;
   video.src=URL.createObjectURL(file);
-  const saved=await load('mix');
+  const saved=await load('voice');
   if(saved instanceof Int16Array){mix=saved;$('play').hidden=$('save').hidden=false;say('វីដេអូចាស់នៅដដែល')}
   else say('វីដេអូចាស់នៅដដែល ប៉ុន្តែមិនទាន់បកប្រែចប់');
 })();
@@ -184,12 +187,12 @@ $('file').onchange=async e=>{
   const file=e.target.files[0]; if(!file) return;
   if(!$('key').value.trim()) return say('សូមដាក់ API key សិន រួចរើសវីដេអូម្ដងទៀត');
   try{localStorage.setItem('key',$('key').value.trim())}catch(e){}
-  $('play').hidden=$('save').hidden=true; mix=null; dubbing=false;
+  $('play').hidden=$('save').hidden=true; mix=null; dubbing=false; video.volume=1;
   video.src=URL.createObjectURL(file);
   try{
     await new Promise((ok,fail)=>{video.onloadedmetadata=ok;video.onerror=()=>fail(new Error('បើកវីដេអូមិនបាន'))});
     if(video.duration>31*60) throw new Error('វីដេអូលើស ៣០ នាទី សូមកាត់ឱ្យខ្លីជាងនេះ');
-    await store('readwrite',s=>s.delete('mix')).catch(()=>{});
+    await store('readwrite',s=>s.delete('voice')).catch(()=>{});
     await keep('file',file);
     say('កំពុងដកសំឡេង...');
     await awake();
@@ -209,11 +212,6 @@ $('file').onchange=async e=>{
 
     const out=new Int16Array(Math.ceil(total*RATE));
     const toInt=v=>Math.max(-1,Math.min(1,v))*32767;
-    for(let t=0;t<total;t+=60){
-      say(`កំពុងផ្គុំសំឡេង ${Math.round(t/total*100)}%`);
-      const part=await audioPart(t,Math.min(t+60,total),RATE), a=t*RATE;
-      for(let i=0;i<part.length&&a+i<out.length;i++) out[a+i]=toInt(part[i]);
-    }
     const decoder=new OfflineAudioContext(1,1,RATE);
     const audio=await pool(lines,5,'កំពុងបង្កើតសំឡេង',async l=>{
       for(let n=0;;n++){
@@ -235,16 +233,17 @@ $('file').onchange=async e=>{
       }
       const data=clip.getChannelData(0), a=Math.max(Math.floor(lines[i].start*RATE),prevEnd);
       prevEnd=a+data.length;
-      for(let j=0;j<data.length&&a+j<out.length;j++) out[a+j]=toInt(out[a+j]/32767*0.12+data[j]);
+      for(let j=0;j<data.length&&a+j<out.length;j++) out[a+j]=toInt(out[a+j]/32767+data[j]);
     }
     mix=out;
-    await keep('mix',out);
+    await keep('voice',out);
     $('play').hidden=$('save').hidden=false;
     say('រួចរាល់!');
   }catch(err){say('មានបញ្ហា៖ '+err.message)}
 };
 
 let cached;
+$('vol').oninput=()=>{$('volv').textContent=$('vol').value+'%';if(dubbing)video.volume=level()};
 function stop(){try{source?.stop()}catch(e){} source=null}
 async function start(dest){
   stop();
@@ -252,7 +251,7 @@ async function start(dest){
   if(!cached||cached.src!==mix){const b=ctx.createBuffer(1,mix.length,RATE), c=b.getChannelData(0);
     for(let i=0;i<mix.length;i++) c[i]=mix[i]/32767; cached={src:mix,b}}
   source=ctx.createBufferSource(); source.buffer=cached.b; source.connect(dest||ctx.destination);
-  video.muted=true; await video.play();
+  video.muted=false; video.volume=dubbing?level():0; await video.play();
   source.start(0,video.currentTime);
 }
 let dubbing=false;
@@ -269,7 +268,9 @@ $('save').onclick=async()=>{
 async function exportVideo(){
   video.pause(); stop(); await awake();
   const M=await import('https://cdn.jsdelivr.net/npm/mediabunny@1.50.8/+esm');
-  const input=new M.Input({formats:M.ALL_FORMATS,source:new M.BlobSource(await (await fetch(video.src)).blob())});
+  const blob=await (await fetch(video.src)).blob();
+  await openAudio(blob);
+  const input=new M.Input({formats:M.ALL_FORMATS,source:new M.BlobSource(blob)});
   const dir=await navigator.storage.getDirectory();
   const handle=await dir.getFileHandle('khmer.mp4',{create:true});
   const output=new M.Output({format:new M.Mp4OutputFormat(),target:new M.StreamTarget(await handle.createWritable(),{chunked:true})});
@@ -296,10 +297,12 @@ async function exportVideo(){
   const step=RATE*5;
   for(let a=0;a<mix.length;a+=step){
     const n=Math.min(step,mix.length-a);
+    const bg=await audioPart(a/RATE,(a+n)/RATE,RATE), vol=level();
     const buffer=new AudioBuffer({length:n*2,numberOfChannels:1,sampleRate:RATE*2}), c=buffer.getChannelData(0);
     for(let i=0;i<n;i++){
       const v=mix[a+i]/32767, next=a+i+1<mix.length?mix[a+i+1]/32767:v;
-      c[i*2]=v; c[i*2+1]=(v+next)/2;
+      const b=bg[i]*vol, b2=(b+(bg[i+1]??bg[i])*vol)/2;
+      c[i*2]=Math.max(-1,Math.min(1,v+b)); c[i*2+1]=Math.max(-1,Math.min(1,(v+next)/2+b2));
     }
     await audio.add(buffer);
     await copyVideo((a+n)/RATE);
