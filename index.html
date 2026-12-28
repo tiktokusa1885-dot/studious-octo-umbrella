@@ -15,9 +15,10 @@ button,label.pick{display:block;background:#0b6e4f;color:#fff;text-align:center;
 <input id="model" value="gemini-flash-lite-latest">
 <label class="pick">រើសវីដេអូ<input id="file" type="file" accept="video/*" hidden></label>
 <p id="status" role="status"></p>
-<video id="video" playsinline controls></video>
+<video id="video" playsinline controls controlsList="nodownload"></video>
 <button id="play" hidden>មើលជាសំឡេងខ្មែរ</button>
-<button id="save" hidden>រក្សាទុកវីដេអូ</button>
+<button id="save" hidden>រក្សាទុកវីដេអូខ្មែរ</button>
+<p><a id="link" hidden>ទាញយកវីដេអូខ្មែរ</a></p>
 <script>
 const $=id=>document.getElementById(id), video=$('video'), RATE=24000;
 let ctx, mix, source;
@@ -260,6 +261,15 @@ video.onpause=stop;
 video.onplaying=()=>{if(dubbing&&!source)start()};
 
 $('save').onclick=async()=>{
+  $('save').disabled=true; $('link').hidden=true;
+  say('កំពុងចាប់ផ្ដើម export...');
+  try{await exportVideo()}
+  catch(err){$('save').disabled=false;say('export មិនបាន៖ '+err.message)}
+};
+video.addEventListener('timeupdate',()=>{
+  if($('save').disabled&&!video.paused) say(`កំពុង export ${Math.round(video.currentTime/video.duration*100)}% កុំបិទអេក្រង់`);
+});
+async function exportVideo(){
   dubbing=false; video.pause(); stop(); video.currentTime=0;
   ctx=ctx||new AudioContext(); await ctx.resume();
   const dest=ctx.createMediaStreamDestination();
@@ -270,10 +280,20 @@ $('save').onclick=async()=>{
   const rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:1.5e6}), parts=[];
   rec.ondataavailable=e=>parts.push(e.data);
   rec.onstop=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(parts,{type}));
-    a.download='khmer.'+type.split('/')[1];a.click();say('បានរក្សាទុកក្នុង Download')};
+    a.download='khmer.'+type.split('/')[1];
+    const link=$('link'); link.href=a.href; link.download=a.download; link.hidden=false;
+    $('save').disabled=false; a.click();say('រួចហើយ! ឯកសារឈ្មោះ '+a.download+' (បើមិនឃើញ ចុច link ខាងក្រោម)')};
   const draw=()=>{g.drawImage(video,0,0);if(!video.ended)requestAnimationFrame(draw)};
-  video.onended=()=>{rec.stop();stop();video.onended=null};
+  const onPause=video.onpause, onPlaying=video.onplaying;
+  video.onended=()=>{rec.stop();stop();video.onended=null;video.onpause=onPause;video.onplaying=onPlaying};
   await awake(); await start(dest); rec.start(1000); draw();
-  say('កំពុង export... កុំបិទអេក្រង់');
-};
+  video.onpause=()=>{
+    if(video.ended) return;
+    stop(); if(rec.state==='recording') rec.pause();
+    say('export បានផ្អាក! ចុច ▶ លើវីដេអូ ដើម្បីបន្ត');
+  };
+  video.onplaying=async()=>{
+    if(!source&&rec.state==='paused'){await start(dest);rec.resume()}
+  };
+}
 </script></body></html>
