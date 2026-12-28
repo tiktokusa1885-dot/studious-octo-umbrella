@@ -273,8 +273,22 @@ async function exportVideo(){
   const dir=await navigator.storage.getDirectory();
   const handle=await dir.getFileHandle('khmer.mp4',{create:true});
   const output=new M.Output({format:new M.Mp4OutputFormat(),target:new M.StreamTarget(await handle.createWritable(),{chunked:true})});
-  const video_only=await M.Conversion.init({input,output,tracks:'primary',audio:{discard:true},composable:true});
-  if(!video_only.isValid||!video_only.utilizedTracks.length) throw new Error('វីដេអូប្រភេទនេះ export មិនបាន');
+  const track=await input.getPrimaryVideoTrack();
+  const vcodec=track.getCodec?await track.getCodec():track.codec;
+  if(!vcodec) throw new Error('វីដេអូប្រភេទនេះ export មិនបាន');
+  const rotation=track.getRotation?await track.getRotation():track.rotation;
+  const decoderConfig=await track.getDecoderConfig(), first=await track.getFirstTimestamp();
+  const picture=new M.EncodedVideoPacketSource(vcodec);
+  output.addVideoTrack(picture,{rotation:rotation||0});
+  const packets=new M.EncodedPacketSink(track).packets();
+  let next=await packets.next();
+  async function copyVideo(until){
+    while(!next.done&&next.value.timestamp-first<until){
+      const p=next.value;
+      await picture.add(first?p.clone({timestamp:p.timestamp-first}):p,{decoderConfig});
+      next=await packets.next();
+    }
+  }
   const codec=await M.canEncodeAudio('aac')?'aac':'opus';
   const audio=new M.AudioBufferSource({codec,bitrate:96e3});
   output.addAudioTrack(audio);
@@ -288,11 +302,12 @@ async function exportVideo(){
       c[i*2]=v; c[i*2+1]=(v+next)/2;
     }
     await audio.add(buffer);
-    await video_only.execute({until:(a+n)/RATE});
+    await copyVideo((a+n)/RATE);
     say(`កំពុងរក្សាទុក ${Math.round((a+n)/mix.length*100)}%`);
   }
   audio.close();
-  await video_only.execute();
+  await copyVideo(Infinity);
+  picture.close();
   await output.finalize();
   const file=await handle.getFile(), link=$('link');
   link.href=URL.createObjectURL(file); link.download='khmer.mp4'; link.hidden=false;
