@@ -12,7 +12,7 @@ button,label.pick{display:block;background:#0b6e4f;color:#fff;text-align:center;
 </style></head><body>
 <h2>បញ្ចូលសំឡេងខ្មែរ</h2>
 <input id="key" type="password" placeholder="Gemini API key (ដាក់តែម្ដង)">
-<input id="model" value="gemini-flash-lite-latest">
+<input id="model" value="gemini-3.8-flash">
 <label class="pick">រើសវីដេអូ<input id="file" type="file" accept="video/*" hidden></label>
 <p id="status" role="status"></p>
 <video id="video" playsinline controls controlsList="nodownload"></video>
@@ -21,6 +21,7 @@ button,label.pick{display:block;background:#0b6e4f;color:#fff;text-align:center;
 <button id="play" hidden>មើលជាសំឡេងខ្មែរ</button>
 <button id="save" hidden>រក្សាទុកវីដេអូខ្មែរ</button>
 <p><a id="link" hidden>ទាញយកវីដេអូខ្មែរ</a></p>
+<details><summary>អត្ថបទដែលបានបកប្រែ</summary><pre id="script" style="white-space:pre-wrap"></pre></details>
 <script>
 const $=id=>document.getElementById(id), video=$('video'), RATE=24000;
 let ctx, mix, source;
@@ -143,7 +144,12 @@ async function translate(data){
 async function ask(parts){
   const models=[$('model').value.trim(),'gemini-flash-latest','gemini-flash-lite-latest'];
   for(let i=0;;i++){
-    try{return await askOnce(parts,models[i%3])}
+    try{
+      const res=await askOnce([...parts,{text:'Every "khmer" value must be in the Khmer language, written only in Khmer script. Never Thai, Lao, Chinese or romanized text.'}],models[i%3]);
+      if(res.some(r=>r.khmer&&(!/[\u1780-\u17FF]/.test(r.khmer)||/[\u0E00-\u0EFF\u4E00-\u9FFF]/.test(r.khmer))))
+        throw new Error('មិនមែនអក្សរខ្មែរ try again');
+      return res;
+    }
     catch(e){
       if(i>=8||!/demand|overload|quota|try again|unavailable|not found/i.test(e.message)) throw e;
       say(`Gemini រវល់ កំពុងសាកម្ដងទៀត (${i+1}/8)...`);
@@ -207,6 +213,7 @@ $('file').onchange=async e=>{
       for(const l of await translate(await wavBase64(part,16000)))
         if(l.khmer&&+l.start+t<total) lines.push({...l,start:+l.start+t});
     }
+    $('script').textContent=lines.map(l=>Math.floor(l.start/60)+':'+String(Math.floor(l.start%60)).padStart(2,'0')+'  '+l.khmer).join('\n');
     if(!lines.length) throw new Error('រកមិនឃើញការនិយាយ');
     lines.sort((a,b)=>a.start-b.start);
 
@@ -225,7 +232,7 @@ $('file').onchange=async e=>{
     for(let i=0;i<lines.length;i++){
       let clip=await decoder.decodeAudioData(audio[i]);
       const room=Math.max((lines[i+1]?.start??total)-lines[i].start,0.5);
-      const speed=Math.min(Math.max(clip.duration/room,1),1.6);
+      const speed=Math.min(Math.max(clip.duration/room,1),1.3);
       if(speed>1){
         const o=new OfflineAudioContext(1,Math.ceil(clip.length/speed),RATE), s=o.createBufferSource();
         s.buffer=clip; s.playbackRate.value=speed; s.connect(o.destination); s.start();
