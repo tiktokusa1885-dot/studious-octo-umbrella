@@ -12,9 +12,10 @@ button,label.pick{display:block;background:#0b6e4f;color:#fff;text-align:center;
 </style></head><body>
 <h2>បញ្ចូលសំឡេងខ្មែរ</h2>
 <input id="key" type="password" placeholder="Gemini API key (ដាក់តែម្ដង)">
-<input id="model" value="gemini-3.8-flash">
+<input id="model" value="gemini-flash-latest">
 <label class="pick">រើសវីដេអូ<input id="file" type="file" accept="video/*" hidden></label>
 <p id="status" role="status"></p>
+<button id="resume" hidden>បន្ត</button>
 <video id="video" playsinline controls controlsList="nodownload"></video>
 <label>🔈 សំឡេងដើម <span id="volv">11%</span>
 <input id="vol" type="range" min="0" max="100" value="11" style="padding:0;border:0"></label>
@@ -106,15 +107,19 @@ async function findSubtitles(total){
 async function fromSubtitles(segs){
   const lines=[], starts=[];
   for(let k=0;k<segs.length;k+=25) starts.push(k);
+  const done=await load('done')||{};
   await pool(starts,2,'កំពុងបកប្រែ',async k=>{
+    if(done[k]){lines.push(...done[k]);return}
+    const result=[];
     const batch=segs.slice(k,k+25), from=batch[0].start, to=batch[batch.length-1].end;
     const parts=[{text:'These are frames from a Chinese drama, each with its Chinese subtitle burned in, and the matching audio. Read the Chinese subtitle of each frame and translate it into accurate, natural spoken Khmer, using the surrounding lines as context. Keep it short. Use the audio to decide the speaker gender. If a frame has no subtitle, or repeats the previous frame subtitle, use an empty string. Return only a JSON array: {"id":number,"gender":"male" or "female","khmer":string}.'},
       {inline_data:{mime_type:'audio/wav',data:await wavBase64(await audioPart(from,to,16000),16000)}}];
     batch.forEach((s,i)=>parts.push({text:`id ${i}, at ${(s.start-from).toFixed(1)}s of the audio:`},{inline_data:{mime_type:'image/jpeg',data:s.img}}));
     for(const r of await ask(parts)){
       const s=batch[r.id];
-      if(s&&r.khmer) lines.push({start:s.start,gender:r.gender,khmer:r.khmer});
+      if(s&&r.khmer) result.push({start:s.start,gender:r.gender,khmer:r.khmer});
     }
+    lines.push(...result); done[k]=result; await keep('done',done);
   });
   return lines.sort((a,b)=>a.start-b.start);
 }
@@ -142,7 +147,7 @@ async function translate(data){
 }
 
 async function ask(parts){
-  const models=[$('model').value.trim(),'gemini-flash-latest','gemini-flash-lite-latest'];
+  const models=[$('model').value.trim(),'gemini-3.8-flash','gemini-flash-lite-latest'];
   for(let i=0;;i++){
     try{
       const res=await askOnce([...parts,{text:'Every "khmer" value must be in the Khmer language, written only in Khmer script. Never Thai, Lao, Chinese or romanized text.'}],models[i%3]);
@@ -186,25 +191,42 @@ const load=k=>store('readonly',s=>s.get(k)).catch(()=>null);
   video.src=URL.createObjectURL(file);
   const saved=await load('voice');
   if(saved instanceof Int16Array){mix=saved;$('play').hidden=$('save').hidden=false;say('វីដេអូចាស់នៅដដែល')}
-  else say('វីដេអូចាស់នៅដដែល ប៉ុន្តែមិនទាន់បកប្រែចប់');
+  else{say('វីដេអូចាស់នៅដដែល ប៉ុន្តែមិនទាន់បកប្រែចប់');$('resume').hidden=false}
 })();
 
-$('file').onchange=async e=>{
-  const file=e.target.files[0]; if(!file) return;
-  if(!$('key').value.trim()) return say('សូមដាក់ API key សិន រួចរើសវីដេអូម្ដងទៀត');
+$('file').onchange=e=>{
+  const file=e.target.files[0]; e.target.value='';
+  if(file) run(file,true);
+};
+$('resume').onclick=async()=>{
+  const file=await load('file');
+  if(file) run(file,false); else say('រកវីដេអូចាស់មិនឃើញ សូមរើសម្ដងទៀត');
+};
+let busy=false;
+async function run(file,fresh){
+  if(busy) return;
+  if(!$('key').value.trim()) return say('សូមដាក់ API key សិន');
   try{localStorage.setItem('key',$('key').value.trim())}catch(e){}
-  $('play').hidden=$('save').hidden=true; mix=null; dubbing=false; video.volume=1;
+  $('play').hidden=$('save').hidden=true; mix=null; dubbing=false; $('link').hidden=true; $('resume').hidden=true; video.volume=1;
+  busy=true;
   video.src=URL.createObjectURL(file);
   try{
     await new Promise((ok,fail)=>{video.onloadedmetadata=ok;video.onerror=()=>fail(new Error('បើកវីដេអូមិនបាន'))});
     if(video.duration>31*60) throw new Error('វីដេអូលើស ៣០ នាទី សូមកាត់ឱ្យខ្លីជាងនេះ');
     await store('readwrite',s=>s.delete('voice')).catch(()=>{});
-    await keep('file',file);
+    if(fresh){
+      for(const k of ['segs','done']) await store('readwrite',s=>s.delete(k)).catch(()=>{});
+      await keep('file',file);
+    }
     say('កំពុងដកសំឡេង...');
     await awake();
     await openAudio(file);
     const total=video.duration, step=240;
-    const segs=await findSubtitles(total);
+    let segs=await load('segs');
+    if(!segs){
+      segs=(await findSubtitles(total)).map(s=>({start:s.start,end:s.end,img:s.img}));
+      await keep('segs',segs);
+    }
     let lines=[];
     if(segs.length>2) lines=await fromSubtitles(segs);
     else for(let t=0;t<total;t+=step){
@@ -246,8 +268,9 @@ $('file').onchange=async e=>{
     await keep('voice',out);
     $('play').hidden=$('save').hidden=false;
     say('រួចរាល់!');
-  }catch(err){say('មានបញ្ហា៖ '+err.message)}
-};
+  }catch(err){say('មានបញ្ហា៖ '+err.message);$('resume').hidden=false}
+  busy=false;
+}
 
 let cached;
 $('vol').oninput=()=>{$('volv').textContent=$('vol').value+'%';if(dubbing)video.volume=level()};
