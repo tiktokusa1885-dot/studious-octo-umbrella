@@ -156,7 +156,7 @@ async function ask(parts){
       return res;
     }
     catch(e){
-      if(i>=8||!/demand|overload|quota|try again|unavailable|not found/i.test(e.message)) throw e;
+      if(i>=8||!(e instanceof SyntaxError||/demand|overload|quota|try again|unavailable|not found/i.test(e.message))) throw e;
       say(`Gemini រវល់ កំពុងសាកម្ដងទៀត (${i+1}/8)...`);
       await new Promise(ok=>setTimeout(ok,5000*(i+1)));
     }
@@ -190,7 +190,7 @@ const load=k=>store('readonly',s=>s.get(k)).catch(()=>null);
   const file=await load('file'); if(!file||video.src) return;
   video.src=URL.createObjectURL(file);
   const saved=await load('voice');
-  if(saved instanceof Int16Array){mix=saved;$('play').hidden=$('save').hidden=false;say('វីដេអូចាស់នៅដដែល')}
+  if(saved instanceof Int16Array){mix=saved;$('play').hidden=$('save').hidden=false;say('វីដេអូចាស់នៅដដែល');$('resume').hidden=false}
   else{say('វីដេអូចាស់នៅដដែល ប៉ុន្តែមិនទាន់បកប្រែចប់');$('resume').hidden=false}
 })();
 
@@ -252,15 +252,17 @@ async function run(file,fresh){
     });
     let prevEnd=0;
     for(let i=0;i<lines.length;i++){
-      let clip=await decoder.decodeAudioData(audio[i]);
-      const room=Math.max((lines[i+1]?.start??total)-lines[i].start,0.5);
-      const speed=Math.min(Math.max(clip.duration/room,1),1.3);
-      if(speed>1){
-        const o=new OfflineAudioContext(1,Math.ceil(clip.length/speed),RATE), s=o.createBufferSource();
-        s.buffer=clip; s.playbackRate.value=speed; s.connect(o.destination); s.start();
-        clip=await o.startRendering();
+      const clip=trim((await decoder.decodeAudioData(audio[i])).getChannelData(0));
+      const from=lines[i].start, next=lines[i+1]?.start??total, room=Math.max(next-from,0.5);
+      let to=from;
+      for(const s of segs){
+        if(s.start<from) continue;
+        if(s.start>=next-0.05||(to>from&&s.start-to>0.1)) break;
+        to=s.end;
       }
-      const data=clip.getChannelData(0), a=Math.max(Math.floor(lines[i].start*RATE),prevEnd);
+      const slot=to>from?Math.min(to-from,room):room;
+      const data=stretch(clip,Math.min(Math.max(clip.length/RATE/slot,0.8),1.5));
+      const a=Math.max(Math.floor(lines[i].start*RATE),prevEnd);
       prevEnd=a+data.length;
       for(let j=0;j<data.length&&a+j<out.length;j++) out[a+j]=toInt(out[a+j]/32767+data[j]);
     }
@@ -274,6 +276,35 @@ async function run(file,fresh){
 
 let cached;
 $('vol').oninput=()=>{$('volv').textContent=$('vol').value+'%';if(dubbing)video.volume=level()};
+// cut the silence around a spoken clip
+function trim(d){
+  let a=0,b=d.length;
+  while(a<b&&Math.abs(d[a])<0.01)a++;
+  while(b>a&&Math.abs(d[b-1])<0.01)b--;
+  return d.subarray(Math.max(0,a-500),Math.min(d.length,b+1000));
+}
+// change speed without changing the pitch
+function stretch(d,speed){
+  const size=960,hop=480,seek=240;
+  if(Math.abs(speed-1)<0.04||d.length<size*2) return d;
+  const out=new Float32Array(Math.ceil(d.length/speed)+size);
+  out.set(d.subarray(0,size));
+  let prev=0,o=hop;
+  for(;;o+=hop){
+    const ideal=Math.round(o*speed), want=prev+hop;
+    if(ideal+seek+size>d.length||want+hop>d.length) break;
+    let best=ideal,score=-Infinity;
+    for(let p=Math.max(0,ideal-seek);p<=ideal+seek;p+=4){
+      let s=0,e=1e-9;
+      for(let i=0;i<hop;i+=4){s+=d[p+i]*d[want+i];e+=d[p+i]*d[p+i]}
+      if(s/Math.sqrt(e)>score){score=s/Math.sqrt(e);best=p}
+    }
+    for(let i=0;i<hop;i++){const w=i/hop;out[o+i]=out[o+i]*(1-w)+d[best+i]*w}
+    out.set(d.subarray(best+hop,best+size),o+hop);
+    prev=best;
+  }
+  return out.subarray(0,Math.min(out.length,o+hop));
+}
 function stop(){try{source?.stop()}catch(e){} source=null}
 async function start(dest){
   stop();
