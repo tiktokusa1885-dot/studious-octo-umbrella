@@ -147,17 +147,22 @@ async function translate(data){
 }
 
 async function ask(parts){
-  const models=[$('model').value.trim(),'gemini-3.8-flash','gemini-flash-lite-latest'];
+  const models=[$('model').value.trim(),'gemini-3.8-flash'];
+  let retried=false;
   for(let i=0;;i++){
     try{
-      const res=await askOnce([...parts,{text:'Every "khmer" value must be in the Khmer language, written only in Khmer script. Never Thai, Lao, Chinese or romanized text.'}],models[i%3]);
-      if(res.some(r=>r.khmer&&(!/[\u1780-\u17FF]/.test(r.khmer)||/[\u0E00-\u0EFF\u4E00-\u9FFF]/.test(r.khmer))))
-        throw new Error('មិនមែនអក្សរខ្មែរ try again');
+      const res=await askOnce([...parts,{text:'Every "khmer" value must be in the Khmer language, written only in Khmer script. Never Thai, Lao, Chinese or romanized text.'}],models[i%models.length]);
+      // a line in the wrong script: ask once more, then drop only that line
+      const bad=r=>r.khmer&&(!/[\u1780-\u17FF]/.test(r.khmer)||/[\u0E00-\u0EFF]/.test(r.khmer));
+      if(res.some(bad)){
+        if(!retried){retried=true;say('ការបកប្រែខ្លះមិនមែនខ្មែរ កំពុងសួរម្ដងទៀត...');continue}
+        return res.map(r=>bad(r)?{...r,khmer:''}:r);
+      }
       return res;
     }
     catch(e){
       if(i>=8||!(e instanceof SyntaxError||/demand|overload|quota|try again|unavailable|not found/i.test(e.message))) throw e;
-      say(`Gemini រវល់ កំពុងសាកម្ដងទៀត (${i+1}/8)...`);
+      say(`Gemini មានបញ្ហា កំពុងសាកម្ដងទៀត (${i+1}/8)៖ ${e.message.slice(0,120)}`);
       await new Promise(ok=>setTimeout(ok,5000*(i+1)));
     }
   }
