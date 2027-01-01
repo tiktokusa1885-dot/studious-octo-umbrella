@@ -147,7 +147,7 @@ async function translate(data){
 }
 
 async function ask(parts){
-  const models=[$('model').value.trim(),'gemini-3.8-flash'];
+  const models=[...new Set([$('model').value.trim(),'gemini-3.8-flash','gemini-3.6-flash','gemini-3-flash-preview','gemini-3.5-flash'])];
   let retried=false;
   for(let i=0;;i++){
     try{
@@ -161,8 +161,8 @@ async function ask(parts){
       return res;
     }
     catch(e){
-      if(i>=8||!(e instanceof SyntaxError||/demand|overload|quota|try again|unavailable|not found/i.test(e.message))) throw e;
-      say(`Gemini មានបញ្ហា កំពុងសាកម្ដងទៀត (${i+1}/8)៖ ${e.message.slice(0,120)}`);
+      if(i>=10||!(e instanceof SyntaxError||/demand|overload|quota|try again|unavailable|not found|no longer available|not supported/i.test(e.message))) throw e;
+      say(`Gemini មានបញ្ហា កំពុងសាកម្ដងទៀត (${i+1}/10)៖ ${e.message.slice(0,120)}`);
       await new Promise(ok=>setTimeout(ok,5000*(i+1)));
     }
   }
